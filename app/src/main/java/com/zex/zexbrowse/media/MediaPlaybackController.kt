@@ -28,19 +28,23 @@ class MediaPlaybackController(private val context: Context) {
     private val audioManager: AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    // 当前正在播放的媒体会话（用于响应音频焦点变化）
-    private var activeMediaSession: MediaSession? = null
-    private var playing = false
+    // 同时在播放的媒体会话集合。
+    // 只记一个「当前会话」会出错：A 标签在放歌、B 标签又放了段音频，B 停止时会命中
+    // 「当前会话」判定，于是把前台服务和音频焦点一起释放，仍在播放的 A 立刻降优先级、
+    // 被系统限速（Android 15 起后台播放必须有前台服务），表现为音乐断续，且与其它应用混音。
+    private val activeMediaSessions = mutableListOf<MediaSession>()
     private var focusRequest: AudioFocusRequest? = null
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        val session = activeMediaSession ?: return@OnAudioFocusChangeListener
+        // 焦点变化对所有正在播放的会话生效，不能只处理最后激活的那一个
+        val sessions = activeMediaSessions.toList()
+        if (sessions.isEmpty()) return@OnAudioFocusChangeListener
         when (change) {
-            // 永久失去焦点（其他应用开始长期播放）：暂停本页播放，符合浏览器惯例
-            AudioManager.AUDIOFOCUS_LOSS -> runCatching { session.pause() }
+            // 永久失去焦点（其他应用开始长期播放）：暂停全部网页播放，符合浏览器惯例
+            AudioManager.AUDIOFOCUS_LOSS -> sessions.forEach { runCatching { it.pause() } }
             // 短暂失去焦点（来电、导航播报等）：先静音，恢复后还原，避免与对方声音混在一起
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> runCatching { session.muteAudio(true) }
-            AudioManager.AUDIOFOCUS_GAIN -> runCatching { session.muteAudio(false) }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> sessions.forEach { runCatching { it.muteAudio(true) } }
+            AudioManager.AUDIOFOCUS_GAIN -> sessions.forEach { runCatching { it.muteAudio(false) } }
             // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK（可降低音量继续播放）不做处理：
             // GeckoView 未暴露音量控制接口，强行静音反而会中断用户正在听的音乐
         }
@@ -63,18 +67,21 @@ class MediaPlaybackController(private val context: Context) {
     }
 
     private fun onPlaybackStarted(session: GeckoSession, mediaSession: MediaSession) {
-        playing = true
-        activeMediaSession = mediaSession
+        if (activeMediaSessions.any { it === mediaSession }) return
+        activeMediaSessions += mediaSession
         // 提示 GeckoView 这是一个重要会话，尽量保留其状态（后台播放更稳）
         runCatching { session.setPriorityHint(GeckoSession.PRIORITY_HIGH) }
-        requestAudioFocus()
-        MediaPlaybackService.start(context)
+        // 只有从「没有播放」变为「有播放」时才需要申请焦点、起前台服务
+        if (activeMediaSessions.size == 1) {
+            requestAudioFocus()
+            MediaPlaybackService.start(context)
+        }
     }
 
     private fun onPlaybackStopped(mediaSession: MediaSession) {
-        if (activeMediaSession !== mediaSession) return
-        playing = false
-        activeMediaSession = null
+        if (!activeMediaSessions.removeAll { it === mediaSession }) return
+        // 还有别的会话在放：前台服务与焦点必须继续保留
+        if (activeMediaSessions.isNotEmpty()) return
         abandonAudioFocus()
         MediaPlaybackService.stop(context)
     }
@@ -102,9 +109,8 @@ class MediaPlaybackController(private val context: Context) {
 
     /** 应用退出（ViewModel 销毁）时释放资源，避免前台服务与焦点残留 */
     fun release() {
-        if (!playing) return
-        playing = false
-        activeMediaSession = null
+        if (activeMediaSessions.isEmpty()) return
+        activeMediaSessions.clear()
         abandonAudioFocus()
         MediaPlaybackService.stop(context)
     }

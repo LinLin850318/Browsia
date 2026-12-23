@@ -141,10 +141,15 @@ class BrowserDownloadWorker(appContext: Context, params: WorkerParameters) : Cor
         return try {
             if (uri.scheme == "file") internalTarget(uri)
             var total = -1L
-            // 续传起点：上次暂停/中断时已经落盘的字节数。
-            // 只有服务端明确支持 Range 并返回 206 时才会从这里开始，
-            // 否则（返回 200）必须从头写，否则会拼出损坏文件。
-            var startOffset = record.downloadedBytes.coerceAtLeast(0L)
+            val isFileTarget = uri.scheme == "file"
+            // 续传起点必须取「目标文件此刻的真实长度」，不能用记录里的 downloadedBytes。
+            // 进度写回是 500ms 节流一次（见下面的 updateProgress），进程被杀时记录必然落后于磁盘；
+            // 而落盘用的是追加模式，追加位置是文件末尾（EOF）而不是记录里的偏移。
+            // 两者不一致时，[记录值, 文件末尾) 这段区间会被写第二遍：文件长度超出真实大小，
+            // SHA-256 也只算了前半段，最终必然判定 hash_mismatch，得到一个打不开的坏文件。
+            // 文件只由本 Worker 顺序追加写入，因此它的长度就是可信的「已下载前缀」长度。
+            val existing = if (isFileTarget) internalTarget(uri).length() else targetSize(uri)
+            var startOffset = existing.coerceAtLeast(0L)
             val ifRange = record.etag
             val requestBuilder = Request.Builder().url(url).header("User-Agent", DOWNLOAD_USER_AGENT)
             if (startOffset > 0L) {
@@ -170,8 +175,6 @@ class BrowserDownloadWorker(appContext: Context, params: WorkerParameters) : Cor
             var lastProgress = -1
             var lastNotifyAt = 0L
             val digest = MessageDigest.getInstance("SHA-256")
-            val isFileTarget = uri.scheme == "file"
-            val existing = if (isFileTarget) internalTarget(uri).length() else targetSize(uri)
             // 只有磁盘上确实已经有 startOffset 这么多数据，追加写才是安全的
             val appendable = startOffset > 0L && existing >= startOffset
             if (startOffset > 0L && !appendable) {
@@ -243,6 +246,13 @@ class BrowserDownloadWorker(appContext: Context, params: WorkerParameters) : Cor
             if (isStopped) {
                 call?.cancel()
                 throw PauseOrCancel()
+            }
+            // 追加写的落盘长度必须与声明的总长一致：
+            // 连接被中途切断、Range 偏移算错、文件被外部改动，都会让长度对不上。
+            // 这种文件与其标成「完成」，不如按失败处理并保留下来供下次续传。
+            if (appendable && total > 0L) {
+                val written = if (isFileTarget) internalTarget(uri).length() else targetSize(uri)
+                if (written != total) error(applicationContext.getString(R.string.dl_err_incomplete))
             }
             val hash = digest.digest().joinToString("") { byte -> "%02x".format(byte) }
             val status = if (expectedHash.isNotBlank() && !hash.equals(expectedHash, true)) "hash_mismatch" else "completed"

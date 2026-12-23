@@ -232,7 +232,17 @@ class MainActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             val display = wm.defaultDisplay ?: return@runCatching
             val modes = display.supportedModes
-            val best = modes.maxByOrNull { it.refreshRate } ?: return@runCatching
+            if (modes.isEmpty()) return@runCatching
+            @Suppress("DEPRECATION")
+            val current = display.mode ?: modes.first()
+            // 只在「与当前分辨率一致」的模式里挑刷新率最高的一个。
+            // 很多机型把 120Hz 只暴露在 FHD 模式下、2K 模式最高 60Hz，
+            // 直接按刷新率取最大值会连带把整机切到低分辨率模式：文字与图标立刻变糊，
+            // 多出来的刷新率补不回清晰度。分辨率相同才允许换模式。
+            val sameSize = modes.filter {
+                it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+            }
+            val best = (sameSize.ifEmpty { modes.toList() }).maxByOrNull { it.refreshRate } ?: return@runCatching
             val lp = window.attributes
             // 优先按 Display 模式设置，精确到具体分辨率/刷新率组合；不支持时再改刷新率字段
             lp.preferredDisplayModeId = best.modeId

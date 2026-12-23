@@ -82,7 +82,13 @@ interface DownloadDao {
     @Query("SELECT * FROM downloads ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<DownloadEntity>>
 
-    @Query("SELECT targetUri FROM downloads WHERE ownsTarget = 1 AND status IN ('queued', 'downloading')")
+    /**
+     * 仍然需要保留分片文件的目标。
+     *
+     * `paused` 必须算进来：暂停是用户主动保留的中间态，记录还在列表里显示「已暂停 43%」，
+     * 清理下载目录时若把它的分片删掉，用户再点「继续」只能从 0 重下，界面上的进度就成了假数字。
+     */
+    @Query("SELECT targetUri FROM downloads WHERE ownsTarget = 1 AND status IN ('queued', 'downloading', 'paused')")
     suspend fun pendingTargets(): List<String>
 
     @Query("UPDATE downloads SET status = :status, progress = :progress, downloadedBytes = :downloaded, totalBytes = :total WHERE id = :id AND status != 'cancelled'")

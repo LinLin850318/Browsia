@@ -131,10 +131,14 @@ class DownloadScheduler(private val context: Context) {
         val target = Uri.parse(record.targetUri)
         if (target.scheme == "file" && runCatching { internalTarget(target) }.isFailure) return false
         // 续传起点以「目标文件当前实际长度」为准，而不是数据库里的下载字节数：
-        // 暂停时最后一小段可能还没写回记录，直接用记录值会漏掉那部分数据。
+        // 记录是 500ms 节流写回的，进程被杀时必然落后于磁盘，直接用记录值会漏掉那部分数据。
         // SAF（外部目录）同样能读到已有长度，只是写入方式不同（见 Worker 中的 "wa" 模式）。
         val onDisk = runCatching { existingSize(target) }.getOrDefault(0L)
-        val offset = if (onDisk > 0L) minOf(onDisk, record.downloadedBytes.takeIf { it > 0L } ?: onDisk) else 0L
+        // 只信磁盘：记录里的字节数是 500ms 节流写回的，进程被杀时必然落后于文件长度，
+        // 而 Worker 用追加模式写文件，追加位置等于文件长度。
+        // 若这里取两者的最小值，Worker 就会从过期的偏移继续请求，却把数据追加到文件末尾，
+        // 同一个区间写两遍，最终得到一个哈希不匹配、打不开的文件。
+        val offset = if (onDisk > 0L) onDisk else 0L
         database.downloadDao().resume(id, offset, record.totalBytes, record.etag)
         val input = Data.Builder()
             .putString(BrowserDownloadWorker.KEY_ID, id)
